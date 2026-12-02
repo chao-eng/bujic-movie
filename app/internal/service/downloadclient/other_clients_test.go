@@ -64,7 +64,7 @@ func TestTransmissionSessionHandshake(t *testing.T) {
 	if sawSession != "session-1" {
 		t.Errorf("session id not echoed: %q", sawSession)
 	}
-	if err := client.Push(context.Background(), PushOptions{
+	if _, err := client.Push(context.Background(), PushOptions{
 		Kind: "magnet", Payload: "magnet:?xt=urn:btih:abc", SavePath: "/downloads/movies/",
 	}); err != nil {
 		t.Fatalf("Push: %v", err)
@@ -96,7 +96,7 @@ func TestTransmissionPushCarriesSavePathOnly(t *testing.T) {
 
 	host, port := splitHostPort(t, srv.URL)
 	client := NewTransmissionClient(Config{Kind: KindTransmission, Host: host, Port: port}, newExecutor(t))
-	if err := client.Push(context.Background(), PushOptions{
+	if _, err := client.Push(context.Background(), PushOptions{
 		Kind: "magnet", Payload: "magnet:?xt=urn:btih:abc", Category: "tv", SavePath: "/downloads/tv/",
 	}); err != nil {
 		t.Fatalf("Push: %v", err)
@@ -200,7 +200,7 @@ func TestDelugeLoginKeepsCookie(t *testing.T) {
 	if loginCalls != 1 {
 		t.Errorf("login calls = %d, want 1", loginCalls)
 	}
-	if err := client.Push(context.Background(), PushOptions{Kind: "magnet", Payload: "magnet:?xt=urn:btih:abc"}); err != nil {
+	if _, err := client.Push(context.Background(), PushOptions{Kind: "magnet", Payload: "magnet:?xt=urn:btih:abc"}); err != nil {
 		t.Fatalf("Push: %v", err)
 	}
 	if addCalls != 1 {
@@ -264,7 +264,7 @@ func TestAria2PushUsesToken(t *testing.T) {
 	if sawToken != "token:s3cret" {
 		t.Errorf("token param = %v", sawToken)
 	}
-	if err := client.Push(context.Background(), PushOptions{
+	if _, err := client.Push(context.Background(), PushOptions{
 		Kind: "magnet", Payload: "magnet:?xt=urn:btih:abc", SavePath: "/downloads/tv",
 	}); err != nil {
 		t.Fatalf("Push: %v", err)

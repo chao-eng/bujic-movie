@@ -13,6 +13,7 @@ import (
 // strings reuse the qBittorrent vocabulary so the UI stays kind-agnostic.
 type Task struct {
 	Hash       string  `json:"hash"`
+	InfoHash   string  `json:"info_hash,omitempty"`
 	Name       string  `json:"name"`
 	SizeBytes  int64   `json:"size_bytes"`
 	Progress   float64 `json:"progress"`
@@ -135,15 +136,32 @@ type Config struct {
 // when the kind's SavePath capability is set; Category likewise.
 type PushOptions struct {
 	// Kind is "magnet" or "torrent" (an http(s) .torrent link).
-	Kind          string
-	Payload       string
-	Name          string
+	Kind    string
+	Payload string
+	Name    string
+	// InfoHash is the torrent hash the indexer published, when known. Clients
+	// use it to tell a duplicate apart from a link they could not parse, and
+	// the grab path uses it to confirm the task really exists afterwards.
+	InfoHash string
+	// Torrent holds the .torrent file bytes when they were fetched on our side.
+	// Downloaders usually cannot reach a tracker's passkey link, so the bytes
+	// are uploaded instead of handing over the URL.
+	Torrent       []byte
 	Category      string
 	SavePath      string
 	Paused        bool
 	Sequential    bool
 	FirstLast     bool
 	ContentLayout string
+}
+
+// PushResult is what a client knows about the task it just accepted. Ref is the
+// handle the client addresses the task by (qBittorrent/Deluge/Transmission
+// infohash, Aria2 GID), empty when the client adds asynchronously and cannot
+// name the task yet.
+type PushResult struct {
+	Ref       string
+	Duplicate bool
 }
 
 // CategoryInfo is one category as reported by the download client.
@@ -165,10 +183,16 @@ type Client interface {
 	// Test logs in and reports the version plus category readiness.
 	Test(ctx context.Context, categories []string) (*Status, error)
 	// Push adds a torrent by URL (magnet or http) with an optional category and
-	// download directory.
-	Push(ctx context.Context, opts PushOptions) error
+	// download directory. The returned result names the new task when the
+	// client can tell; a client that adds asynchronously leaves Ref empty and
+	// the caller confirms the task through Tasks.
+	Push(ctx context.Context, opts PushOptions) (PushResult, error)
 	// Tasks lists current torrents.
 	Tasks(ctx context.Context) ([]Task, error)
+	// Find reports whether the task named by ref (infohash or client handle) is
+	// present. It is how a grab confirms the downloader really accepted the
+	// torrent instead of trusting an ambiguous "Ok." response.
+	Find(ctx context.Context, ref string) (*Task, bool, error)
 	// Action pauses, resumes or deletes one torrent.
 	Action(ctx context.Context, hash, action string, deleteFiles bool) error
 	// Categories lists the category names that already exist in the client.

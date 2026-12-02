@@ -2,6 +2,7 @@ package downloadclient
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"strconv"
@@ -98,8 +99,10 @@ func (c *Aria2Client) Test(ctx context.Context, categories []string) (*Status, e
 }
 
 // Push adds a magnet or torrent link. Aria2 also accepts an http(s) .torrent
-// URL through addUri, so both kinds use the same call.
-func (c *Aria2Client) Push(ctx context.Context, opts PushOptions) error {
+// URL through addUri, so both kinds use the same call. When the .torrent bytes
+// are supplied they are uploaded as the torrent body instead, so Aria2 never
+// has to reach the tracker.
+func (c *Aria2Client) Push(ctx context.Context, opts PushOptions) (PushResult, error) {
 	options := map[string]string{}
 	if path := normalizeSavePath(opts.SavePath); path != "" {
 		options["dir"] = path
@@ -107,19 +110,48 @@ func (c *Aria2Client) Push(ctx context.Context, opts PushOptions) error {
 	if opts.Paused {
 		options["pause"] = "true"
 	}
-	params := []any{[]string{opts.Payload}}
-	if len(options) > 0 {
-		params = append(params, options)
-	}
 
 	var gid string
-	if err := c.call(ctx, "aria2.addUri", params, &gid); err != nil {
-		return err
+	if len(opts.Torrent) > 0 {
+		// addTorrent takes the raw bytes base64-encoded, with the URIs as a
+		// separate argument.
+		params := []any{base64.StdEncoding.EncodeToString(opts.Torrent), []string{}, options}
+		if err := c.call(ctx, "aria2.addTorrent", params, &gid); err != nil {
+			return PushResult{}, err
+		}
+	} else {
+		params := []any{[]string{opts.Payload}}
+		if len(options) > 0 {
+			params = append(params, options)
+		}
+		if err := c.call(ctx, "aria2.addUri", params, &gid); err != nil {
+			return PushResult{}, err
+		}
 	}
 	if strings.TrimSpace(gid) == "" {
-		return NewError(KindRejected, "下载器没有返回任务标识", nil)
+		return PushResult{}, NewError(KindRejected, "下载器没有返回任务标识", nil)
 	}
-	return nil
+	return PushResult{Ref: gid}, nil
+}
+
+// Find reports whether the Aria2 task with this GID is present. Infohashes are
+// accepted too, since the task list exposes them as well.
+func (c *Aria2Client) Find(ctx context.Context, ref string) (*Task, bool, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return nil, false, NewError(KindUnsupported, "缺少任务标识", nil)
+	}
+	tasks, err := c.Tasks(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	hash := NormaliseHash(ref)
+	for i, task := range tasks {
+		if task.Hash == ref || (hash != "" && NormaliseHash(task.InfoHash) == hash) {
+			return &tasks[i], true, nil
+		}
+	}
+	return nil, false, nil
 }
 
 // aria2Fields keeps the status payload small; Aria2 returns every field unless
@@ -159,6 +191,7 @@ func (c *Aria2Client) Tasks(ctx context.Context) ([]Task, error) {
 		}
 		out = append(out, Task{
 			Hash:           s.GID,
+			InfoHash:       NormaliseHash(s.InfoHash),
 			Name:           s.BitTorrentNameOrDefault(),
 			SizeBytes:      total,
 			Progress:       progress,

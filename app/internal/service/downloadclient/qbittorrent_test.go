@@ -132,7 +132,7 @@ func TestTST033_PushSendsCategory(t *testing.T) {
 	defer srv.Close()
 
 	client := newClient(t, srv)
-	err := client.Push(context.Background(), PushOptions{Kind: "magnet", Payload: "magnet:?xt=urn:btih:abc", Category: "tv", Name: "n"})
+	_, err := client.Push(context.Background(), PushOptions{Kind: "magnet", Payload: "magnet:?xt=urn:btih:abc", Category: "tv", Name: "n"})
 	if err != nil {
 		t.Fatalf("Push: %v", err)
 	}
@@ -144,7 +144,9 @@ func TestTST033_PushSendsCategory(t *testing.T) {
 	}
 }
 
-// TST-034: a duplicate torrent is rejected with a stable kind.
+// TST-034: "Fails." is ambiguous — qBittorrent answers it both for a duplicate
+// and for a link it could not parse. Only the task list can tell them apart, so
+// a duplicate must be confirmed there before it is reported as success.
 func TestTST034_PushDuplicateRejected(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -153,15 +155,46 @@ func TestTST034_PushDuplicateRejected(t *testing.T) {
 			_, _ = w.Write([]byte("Ok."))
 		case "/api/v2/torrents/add":
 			_, _ = w.Write([]byte("Fails."))
+		case "/api/v2/torrents/info":
+			_, _ = w.Write([]byte(`[{"hash":"0123456789abcdef0123456789abcdef01234567","name":"t","state":"downloading"}]`))
 		}
 	}))
 	defer srv.Close()
 
 	client := newClient(t, srv)
-	err := client.Push(context.Background(), PushOptions{Kind: "magnet", Payload: "magnet:?xt=urn:btih:abc", Name: "n"})
+	_, err := client.Push(context.Background(), PushOptions{
+		Kind: "magnet", Payload: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567", Name: "n",
+	})
 	var qErr *Error
 	if !As(err, &qErr) || qErr.Kind != KindDuplicate {
 		t.Fatalf("kind = %v, want duplicate", err)
+	}
+}
+
+// TST-034: "Fails." for a torrent the client does not have is a rejection. The
+// old code called it a duplicate, which is how the UI reported "任务已创建" for
+// downloads that never existed.
+func TestTST034_PushFailsIsRejectedWhenTaskAbsent(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/auth/login":
+			http.SetCookie(w, &http.Cookie{Name: "SID", Value: "abc"})
+			_, _ = w.Write([]byte("Ok."))
+		case "/api/v2/torrents/add":
+			_, _ = w.Write([]byte("Fails."))
+		case "/api/v2/torrents/info":
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer srv.Close()
+
+	client := newClient(t, srv)
+	_, err := client.Push(context.Background(), PushOptions{
+		Kind: "magnet", Payload: "magnet:?xt=urn:btih:abc", Name: "n",
+	})
+	var qErr *Error
+	if !As(err, &qErr) || qErr.Kind != KindRejected {
+		t.Fatalf("kind = %v, want rejected", err)
 	}
 }
 
@@ -349,7 +382,7 @@ func TestTST033_PushSendsCategoryWithoutSavePath(t *testing.T) {
 	defer srv.Close()
 
 	client := newClient(t, srv)
-	if err := client.Push(context.Background(), PushOptions{
+	if _, err := client.Push(context.Background(), PushOptions{
 		Kind: "magnet", Payload: "magnet:?xt=urn:btih:abc",
 		Category: "tv", SavePath: "/downloads/tv-4k",
 	}); err != nil {

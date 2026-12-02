@@ -196,9 +196,9 @@ func (c *DelugeClient) labelPluginEnabled(ctx context.Context) bool {
 }
 
 // Push adds a magnet or torrent link, then applies the label and save path.
-func (c *DelugeClient) Push(ctx context.Context, opts PushOptions) error {
+func (c *DelugeClient) Push(ctx context.Context, opts PushOptions) (PushResult, error) {
 	if err := c.ensureLogin(ctx); err != nil {
-		return err
+		return PushResult{}, err
 	}
 
 	options := map[string]any{"add_paused": opts.Paused, "remove_at_ratio": false}
@@ -209,9 +209,14 @@ func (c *DelugeClient) Push(ctx context.Context, opts PushOptions) error {
 	payload := strings.TrimSpace(opts.Payload)
 	var hash string
 	var err error
-	if isMagnet(payload) {
+	switch {
+	case len(opts.Torrent) > 0:
+		// Hand over the bytes: the daemon usually cannot reach the tracker link.
+		name := strings.TrimSpace(opts.Name) + ".torrent"
+		err = c.call(ctx, "core.add_torrent_file", []any{name, base64.StdEncoding.EncodeToString(opts.Torrent), options}, &hash)
+	case isMagnet(payload):
 		err = c.call(ctx, "core.add_torrent_magnet", []any{payload, options}, &hash)
-	} else {
+	default:
 		// Deluge 2.x has add_torrent_url; 1.3 does not. Try the URL first so the
 		// daemon does the fetching, then fall back to handing over raw bytes
 		// (which keeps the fetch inside the shared executor: proxy, timeout,
@@ -220,25 +225,25 @@ func (c *DelugeClient) Push(ctx context.Context, opts PushOptions) error {
 		if err != nil && isUnknownMethod(err) {
 			data, name, ferr := c.fetchTorrent(ctx, payload)
 			if ferr != nil {
-				return ferr
+				return PushResult{}, ferr
 			}
 			err = c.call(ctx, "core.add_torrent_file", []any{name, base64.StdEncoding.EncodeToString(data), options}, &hash)
 		}
 	}
 	if err != nil {
-		return err
+		return PushResult{}, err
 	}
 	if strings.TrimSpace(hash) == "" {
-		return NewError(KindRejected, "下载器没有返回任务标识", nil)
+		return PushResult{}, NewError(KindRejected, "下载器没有返回任务标识", nil)
 	}
 
 	if category := strings.TrimSpace(opts.Category); category != "" && c.labelPluginEnabled(ctx) {
 		_ = c.call(ctx, "label.add", []any{category}, nil)
 		if err := c.call(ctx, "label.set_torrent", []any{hash, category}, nil); err != nil {
-			return err
+			return PushResult{}, err
 		}
 	}
-	return nil
+	return PushResult{Ref: NormaliseHash(hash)}, nil
 }
 
 // isUnknownMethod reports the error a Deluge version without a method returns.
@@ -276,8 +281,40 @@ func (c *DelugeClient) fetchTorrent(ctx context.Context, rawURL string) ([]byte,
 
 // Tasks lists every torrent through the Web UI aggregate call.
 func (c *DelugeClient) Tasks(ctx context.Context) ([]Task, error) {
+	tasks, _, err := c.listTorrents(ctx)
+	return tasks, err
+}
+
+// Find reports whether a torrent with this hash is present. Deluge's Web UI
+// offers no targeted lookup, so this filters the aggregate snapshot.
+func (c *DelugeClient) Find(ctx context.Context, ref string) (*Task, bool, error) {
+	hash := NormaliseHash(ref)
+	if hash == "" {
+		return nil, false, NewError(KindUnsupported, "缺少任务标识", nil)
+	}
+	tasks, keys, err := c.listTorrents(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	// Deluge keys the torrents map by hash, and older builds key it by a
+	// state bucket, so both spellings are checked.
+	for i, task := range tasks {
+		if NormaliseHash(task.Hash) != hash {
+			continue
+		}
+		if keys[i] != "" && NormaliseHash(keys[i]) != hash {
+			continue
+		}
+		return &tasks[i], true, nil
+	}
+	return nil, false, nil
+}
+
+// listTorrents decodes web.update_ui. keys[i] is the map key a task arrived
+// under, which is a hash on current Deluge and a state bucket on older builds.
+func (c *DelugeClient) listTorrents(ctx context.Context) ([]Task, []string, error) {
 	if err := c.ensureLogin(ctx); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	fields := []string{
 		"hash", "name", "state", "progress", "eta", "total_size",
@@ -298,10 +335,11 @@ func (c *DelugeClient) Tasks(ctx context.Context) ([]Task, error) {
 		} `json:"torrents"`
 	}
 	if err := c.call(ctx, "web.update_ui", []any{fields, map[string]any{}}, &payload); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	out := make([]Task, 0, len(payload.Torrents))
-	for _, t := range payload.Torrents {
+	keys := make([]string, 0, len(payload.Torrents))
+	for key, t := range payload.Torrents {
 		if t.Hash == "" {
 			continue
 		}
@@ -321,8 +359,9 @@ func (c *DelugeClient) Tasks(ctx context.Context) ([]Task, error) {
 			ConnectedSeeds: t.NumSeeds,
 			AvailableSeeds: t.TotalSeeds,
 		})
+		keys = append(keys, key)
 	}
-	return out, nil
+	return out, keys, nil
 }
 
 // delugeState maps Deluge's state strings onto the shared vocabulary.

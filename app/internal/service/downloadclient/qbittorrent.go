@@ -1,8 +1,10 @@
 package downloadclient
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -157,11 +159,17 @@ func (c *QBittorrentClient) createCategory(ctx context.Context, name, savePath s
 	return nil
 }
 
-// Push adds a torrent. Payload is a magnet URI or an http(s) torrent URL. A save
-// path is honoured by qBittorrent itself; a category also carries its own path.
-func (c *QBittorrentClient) Push(ctx context.Context, opts PushOptions) error {
+// Push adds a torrent. Payload is a magnet URI or an http(s) torrent URL; when
+// Torrent carries the .torrent bytes they are uploaded instead, because a
+// downloader often cannot reach the indexer itself.
+//
+// The response is deliberately not trusted on its own: qBittorrent answers
+// "Fails." both for a duplicate and for a link it could not parse, and answers
+// "Ok." even when the torrent never gets added. The caller confirms through
+// Find before telling the user the task exists.
+func (c *QBittorrentClient) Push(ctx context.Context, opts PushOptions) (PushResult, error) {
 	if err := c.ensureLogin(ctx); err != nil {
-		return err
+		return PushResult{}, err
 	}
 	category := strings.TrimSpace(opts.Category)
 	if category != "" {
@@ -169,9 +177,62 @@ func (c *QBittorrentClient) Push(ctx context.Context, opts PushOptions) error {
 		_ = c.createCategory(ctx, category, "")
 	}
 
+	hash := optsHash(opts)
+
+	var resp *httpclient.Response
+	var err error
+	if len(opts.Torrent) > 0 {
+		resp, err = c.addTorrentFile(ctx, opts, category)
+	} else {
+		resp, err = c.addTorrentURL(ctx, opts, category)
+	}
+	if err != nil {
+		return PushResult{}, translateHTTP(err)
+	}
+
+	body := strings.TrimSpace(string(resp.Body))
+	if resp.Status == http.StatusConflict {
+		return PushResult{Ref: hash, Duplicate: true}, NewError(KindDuplicate, "下载器中已存在该种子", nil)
+	}
+	if resp.Status >= 400 {
+		return PushResult{}, NewError(KindRejected, fmt.Sprintf("下载器拒绝该任务（%d）", resp.Status), nil)
+	}
+	if strings.EqualFold(body, "Fails.") {
+		// Either the torrent is already there, or qBittorrent could not parse
+		// what it was given. Only the task list can tell which one it is; without
+		// this check the UI reported a created task that never existed.
+		if hash != "" {
+			if _, found, findErr := c.Find(ctx, hash); findErr == nil && found {
+				return PushResult{Ref: hash, Duplicate: true}, NewError(KindDuplicate, "下载器中已存在该种子", nil)
+			}
+		}
+		return PushResult{}, NewError(KindRejected, "下载器没有接受该任务：种子链接可能已失效或无法识别", nil)
+	}
+	return PushResult{Ref: hash}, nil
+}
+
+func optsHash(opts PushOptions) string {
+	if hash := NormaliseHash(opts.InfoHash); hash != "" {
+		return hash
+	}
+	if hash := HashFromMagnet(opts.Payload); hash != "" {
+		return hash
+	}
+	// A .torrent upload carries no hash on the wire, so it is computed from the
+	// info dictionary. Without it the task could not be confirmed afterwards and
+	// a perfectly good grab would be reported as unknown.
+	if len(opts.Torrent) > 0 {
+		if hash, err := HashFromTorrent(opts.Torrent); err == nil {
+			return hash
+		}
+	}
+	return ""
+}
+
+// pushForm is the field set every add call shares.
+func (c *QBittorrentClient) pushForm(opts PushOptions, category string) url.Values {
 	form := url.Values{}
 	form.Set("paused", boolString(opts.Paused))
-	form.Set("urls", opts.Payload)
 	if category != "" {
 		form.Set("category", category)
 	}
@@ -194,8 +255,13 @@ func (c *QBittorrentClient) Push(ctx context.Context, opts PushOptions) error {
 	case "original":
 		form.Set("contentLayout", "Original")
 	}
+	return form
+}
 
-	resp, err := c.exec.Do(ctx, httpclient.Request{
+func (c *QBittorrentClient) addTorrentURL(ctx context.Context, opts PushOptions, category string) (*httpclient.Response, error) {
+	form := c.pushForm(opts, category)
+	form.Set("urls", opts.Payload)
+	return c.exec.Do(ctx, httpclient.Request{
 		Method:      http.MethodPost,
 		URL:         c.baseURL + "/api/v2/torrents/add",
 		Header:      mergeHeaders(c.headers(), "Content-Type", "application/x-www-form-urlencoded"),
@@ -204,24 +270,52 @@ func (c *QBittorrentClient) Push(ctx context.Context, opts PushOptions) error {
 		Proxy:       c.cfg.Proxy,
 		BypassProxy: c.cfg.Proxy == "",
 	})
+}
+
+// addTorrentFile uploads the .torrent bytes we fetched ourselves. This is the
+// only path that works when the indexer is unreachable from the downloader.
+func (c *QBittorrentClient) addTorrentFile(ctx context.Context, opts PushOptions, category string) (*httpclient.Response, error) {
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	for key, values := range c.pushForm(opts, category) {
+		for _, value := range values {
+			_ = writer.WriteField(key, value)
+		}
+	}
+	part, err := writer.CreateFormFile("torrents", torrentFileName(opts))
 	if err != nil {
-		return translateHTTP(err)
+		return nil, err
 	}
-	body := strings.TrimSpace(string(resp.Body))
-	if resp.Status == http.StatusConflict || strings.Contains(strings.ToLower(body), "duplicate") {
-		return NewError(KindDuplicate, "下载器中已存在该种子", nil)
+	if _, err := part.Write(opts.Torrent); err != nil {
+		return nil, err
 	}
-	if resp.Status >= 400 {
-		return NewError(KindRejected, fmt.Sprintf("下载器拒绝该任务（%d）", resp.Status), nil)
+	if err := writer.Close(); err != nil {
+		return nil, err
 	}
-	if strings.EqualFold(body, "Fails.") {
-		// qBittorrent answers "Fails." both for a duplicate and for a link it
-		// cannot parse. Nothing else is actionable for the user here, and the
-		// record keeps the real task state from the session, so it is classified
-		// as "already present" rather than a hard failure.
-		return NewError(KindDuplicate, "下载器已存在该种子，或无法解析该链接", nil)
+	return c.exec.Do(ctx, httpclient.Request{
+		Method:      http.MethodPost,
+		URL:         c.baseURL + "/api/v2/torrents/add",
+		Header:      mergeHeaders(c.headers(), "Content-Type", writer.FormDataContentType()),
+		Body:        bytes.NewReader(buf.Bytes()),
+		NoRetry:     true,
+		Proxy:       c.cfg.Proxy,
+		BypassProxy: c.cfg.Proxy == "",
+	})
+}
+
+// torrentFileName gives the uploaded file a name qBittorrent can show.
+func torrentFileName(opts PushOptions) string {
+	name := strings.TrimSpace(opts.Name)
+	if name == "" {
+		name = "download"
 	}
-	return nil
+	name = strings.Map(func(r rune) rune {
+		if strings.ContainsRune(`/\:*?"<>|`, r) {
+			return '_'
+		}
+		return r
+	}, name)
+	return name + ".torrent"
 }
 
 // Categories lists existing categories with their save paths. The path is shown
@@ -328,6 +422,29 @@ func (c *QBittorrentClient) Tasks(ctx context.Context) ([]Task, error) {
 		return nil, err
 	}
 	return parseTasks(body), nil
+}
+
+// Find reports whether the torrent with this infohash is already in the client.
+// torrents/info?hashes= is a targeted query, so a confirmation costs one small
+// request rather than listing the whole session.
+func (c *QBittorrentClient) Find(ctx context.Context, ref string) (*Task, bool, error) {
+	hash := NormaliseHash(ref)
+	if hash == "" {
+		return nil, false, NewError(KindUnsupported, "缺少任务标识", nil)
+	}
+	if err := c.ensureLogin(ctx); err != nil {
+		return nil, false, err
+	}
+	body, err := c.get(ctx, "/api/v2/torrents/info?hashes="+url.QueryEscape(hash))
+	if err != nil {
+		return nil, false, err
+	}
+	for _, task := range parseTasks(body) {
+		if NormaliseHash(task.Hash) == hash {
+			return &task, true, nil
+		}
+	}
+	return nil, false, nil
 }
 
 // Action applies pause/resume/delete to one torrent.

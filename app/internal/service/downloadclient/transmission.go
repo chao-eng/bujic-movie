@@ -134,15 +134,50 @@ func (c *TransmissionClient) Test(ctx context.Context, categories []string) (*St
 
 // Push adds a magnet or torrent link. Category is ignored: Transmission cannot
 // map one to a folder, so only the explicit save path matters.
-func (c *TransmissionClient) Push(ctx context.Context, opts PushOptions) error {
-	args := map[string]any{
-		"filename": opts.Payload,
-		"paused":   opts.Paused,
+func (c *TransmissionClient) Push(ctx context.Context, opts PushOptions) (PushResult, error) {
+	args := map[string]any{"paused": opts.Paused}
+	if len(opts.Torrent) > 0 {
+		// Hand over the bytes: the daemon usually cannot reach the tracker link.
+		args["metainfo"] = base64.StdEncoding.EncodeToString(opts.Torrent)
+	} else {
+		args["filename"] = opts.Payload
 	}
 	if path := normalizeSavePath(opts.SavePath); path != "" {
 		args["download-dir"] = path
 	}
-	return c.call(ctx, "torrent-add", args, nil)
+	var payload struct {
+		Added     *transmissionTorrent `json:"torrent-added"`
+		Duplicate *transmissionTorrent `json:"torrent-duplicate"`
+	}
+	if err := c.call(ctx, "torrent-add", args, &payload); err != nil {
+		return PushResult{}, err
+	}
+	if payload.Duplicate != nil {
+		return PushResult{Ref: firstNonEmptyHash(payload.Duplicate, opts), Duplicate: true},
+			NewError(KindDuplicate, "下载器中已存在该种子", nil)
+	}
+	ref := ""
+	if payload.Added != nil {
+		ref = NormaliseHash(payload.Added.HashString)
+	}
+	if ref == "" {
+		ref = optsHash(opts)
+	}
+	return PushResult{Ref: ref}, nil
+}
+
+// transmissionTorrent is the add-response shape, which only carries the hash.
+type transmissionTorrent struct {
+	HashString string `json:"hashString"`
+}
+
+func firstNonEmptyHash(t *transmissionTorrent, opts PushOptions) string {
+	if t != nil {
+		if hash := NormaliseHash(t.HashString); hash != "" {
+			return hash
+		}
+	}
+	return optsHash(opts)
 }
 
 var transmissionFields = []string{
@@ -152,6 +187,37 @@ var transmissionFields = []string{
 
 // Tasks lists every torrent.
 func (c *TransmissionClient) Tasks(ctx context.Context) ([]Task, error) {
+	torrents, err := c.listTorrents(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	return torrents, nil
+}
+
+// Find reports whether a torrent with this hash is present.
+func (c *TransmissionClient) Find(ctx context.Context, ref string) (*Task, bool, error) {
+	hash := NormaliseHash(ref)
+	if hash == "" {
+		return nil, false, NewError(KindUnsupported, "缺少任务标识", nil)
+	}
+	torrents, err := c.listTorrents(ctx, []string{hash})
+	if err != nil {
+		return nil, false, err
+	}
+	for _, t := range torrents {
+		if NormaliseHash(t.Hash) == hash {
+			return &t, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+// listTorrents queries torrent-get, optionally narrowed to a set of hashes.
+func (c *TransmissionClient) listTorrents(ctx context.Context, hashes []string) ([]Task, error) {
+	args := map[string]any{"fields": transmissionFields}
+	if hashes != nil {
+		args["ids"] = hashes
+	}
 	var payload struct {
 		Torrents []struct {
 			HashString       string  `json:"hashString"`
@@ -168,7 +234,7 @@ func (c *TransmissionClient) Tasks(ctx context.Context) ([]Task, error) {
 			} `json:"trackers"`
 		} `json:"torrents"`
 	}
-	if err := c.call(ctx, "torrent-get", map[string]any{"fields": transmissionFields}, &payload); err != nil {
+	if err := c.call(ctx, "torrent-get", args, &payload); err != nil {
 		return nil, err
 	}
 	out := make([]Task, 0, len(payload.Torrents))
