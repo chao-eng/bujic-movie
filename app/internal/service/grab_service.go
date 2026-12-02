@@ -10,6 +10,7 @@ import (
 	"github.com/bujic-movie/bujic-movie/internal/config"
 	"github.com/bujic-movie/bujic-movie/internal/model/entity"
 	"github.com/bujic-movie/bujic-movie/internal/repository"
+	"github.com/bujic-movie/bujic-movie/internal/service/connector"
 	"github.com/bujic-movie/bujic-movie/internal/service/downloadclient"
 	"github.com/bujic-movie/bujic-movie/pkg/logger"
 )
@@ -65,6 +66,9 @@ const (
 	GrabKindClient    = "client"
 	GrabKindCategory  = "category"
 	GrabKindPending   = "pending"
+	// GrabKindSource means the site's own download link could not be resolved,
+	// so nothing was sent to the downloader at all.
+	GrabKindSource = "source"
 )
 
 // GrabService turns a search result into a download task and records it.
@@ -226,18 +230,39 @@ func (s *GrabService) Grab(ctx context.Context, req GrabRequest) (*GrabResult, e
 		record.Title = req.Fingerprint
 	}
 
-	payload := strings.TrimSpace(req.DownloadURL)
-	if payload == "" {
+	if strings.TrimSpace(req.DownloadURL) == "" {
 		return nil, &InputError{Field: "download_url", Message: "缺少下载链接"}
 	}
 
 	grabCtx, cancel := context.WithTimeout(ctx, s.timeout())
 	defer cancel()
 
+	// The row's link is not necessarily download-ready: many trackers (Torrent
+	// Downloads among them) put the detail page there, and a .torrent link only
+	// exists on that page. Handing the page URL to a download client produced a
+	// "created" task in the UI that the client silently dropped, so the real
+	// link — and, for a .torrent, its bytes — is resolved here first.
+	ref, resolveErr := s.resolvePayload(grabCtx, *indexer, req)
+	if resolveErr != nil {
+		record.Status = "failed"
+		record.ErrorKind = "source"
+		_ = s.repo.CreateRecord(record)
+		return &GrabResult{
+			RecordID: record.ID, ClientID: client.ID, ClientName: client.Name,
+			Category: target.Category, SavePath: target.SavePath, Status: record.Status,
+			Message: resolveErr.Error(),
+		}, &GrabError{Kind: GrabKindSource, Message: resolveErr.Error()}
+	}
+	if ref.InfoHash != "" {
+		record.InfoHash = ref.InfoHash
+	}
+
 	clientImpl := s.clients.Client(*client)
-	pushErr := clientImpl.Push(grabCtx, downloadclient.PushOptions{
-		Kind:          req.DownloadType,
-		Payload:       payload,
+	pushed, pushErr := clientImpl.Push(grabCtx, downloadclient.PushOptions{
+		Kind:          ref.Type,
+		Payload:       ref.URL,
+		Torrent:       ref.Torrent,
+		InfoHash:      ref.InfoHash,
 		Name:          req.Title,
 		Category:      target.Category,
 		SavePath:      target.SavePath,
@@ -246,23 +271,56 @@ func (s *GrabService) Grab(ctx context.Context, req GrabRequest) (*GrabResult, e
 		FirstLast:     client.FirstLastFirst,
 		ContentLayout: client.ContentLayout,
 	})
+	if pushed.Ref != "" {
+		record.InfoHash = pushed.Ref
+	}
+
+	// A push that reported success is not proof the torrent exists: qBittorrent
+	// answers "Ok." for links it then rejects. The task is confirmed against the
+	// downloader before the record — and the user — is told it was created.
+	var (
+		confirmed  bool
+		task       *downloadclient.Task
+		checked    bool
+		confirmErr error
+	)
+	if pushErr == nil {
+		confirmed, task, checked, confirmErr = s.confirm(grabCtx, clientImpl, pushed.Ref)
+	}
 
 	switch {
-	case pushErr == nil:
+	case pushErr != nil && isDuplicateErr(pushErr):
 		record.Status = "created"
 		s.clients.MarkAvailable(client.ID)
 		s.indexers.RecordSuccess(indexer.ID, 0)
-	case isDuplicateErr(pushErr):
-		record.Status = "created"
-		s.clients.MarkAvailable(client.ID)
-	case errors.Is(pushErr, context.DeadlineExceeded) || isTimeoutErr(pushErr):
+	case pushErr != nil && (errors.Is(pushErr, context.DeadlineExceeded) || isTimeoutErr(pushErr)):
 		// Result unknown: keep pending so the task list can reconcile.
 		record.Status = "pending"
 		record.ErrorKind = "timeout"
-	default:
+	case pushErr != nil:
 		record.Status = "failed"
 		record.ErrorKind = errorKindOf(pushErr)
 		s.clients.MarkUnavailable(client.ID)
+	case !checked:
+		// The client accepted the request but exposed no handle to verify it
+		// with, so the outcome cannot be asserted.
+		record.Status = "pending"
+		record.ErrorKind = "unverified"
+	case confirmErr != nil:
+		// The client accepted the request but its task list could not be read, so
+		// the outcome is genuinely unknown rather than successful.
+		record.Status = "pending"
+		record.ErrorKind = "confirm"
+	case confirmed:
+		record.Status = "created"
+		s.clients.MarkAvailable(client.ID)
+		s.indexers.RecordSuccess(indexer.ID, 0)
+	default:
+		// The client is reachable and answered; it simply has no such task. That
+		// is not an availability problem, so the failover counter stays put.
+		record.Status = "failed"
+		record.ErrorKind = "not_accepted"
+		s.clients.MarkAvailable(client.ID)
 	}
 
 	if err := s.repo.CreateRecord(record); err != nil {
@@ -274,19 +332,108 @@ func (s *GrabService) Grab(ctx context.Context, req GrabRequest) (*GrabResult, e
 		RecordID: record.ID, ClientID: client.ID, ClientName: client.Name,
 		Category: target.Category, SavePath: target.SavePath,
 		InfoHash: record.InfoHash, Status: record.Status,
+		Duplicate: pushErr != nil && isDuplicateErr(pushErr),
+	}
+	if task != nil && task.Name != "" && record.Status == "created" {
+		result.Message = "任务已在下载器中创建"
 	}
 	s.metrics.RecordEvent("grab_result", 0, record.Status == "created")
 	switch record.Status {
 	case "created":
-		result.Message = "任务已创建"
+		if result.Message == "" {
+			result.Message = "任务已创建"
+		}
 		return result, nil
 	case "pending":
-		result.Message = "结果未知，请到下载任务页确认"
+		result.Message = "已提交，但下载器尚未确认该任务；请到下载任务页核对"
 		return result, &GrabError{Kind: GrabKindPending, Message: result.Message}
 	default:
-		result.Message = failureText(pushErr)
+		if pushErr != nil {
+			result.Message = failureText(pushErr)
+		} else {
+			result.Message = "下载器没有接受该任务（未出现在任务列表中）"
+		}
 		return result, &GrabError{Kind: GrabKindClient, Message: result.Message}
 	}
+}
+
+// resolvePayload turns a search result into something a download client can
+// actually consume. A magnet passes through; anything else is expanded by the
+// connector, which follows the detail page and fetches .torrent bytes when the
+// link is a plain file.
+func (s *GrabService) resolvePayload(ctx context.Context, indexer entity.SearchIndexer, req GrabRequest) (*connector.DownloadRef, error) {
+	link := strings.TrimSpace(req.DownloadURL)
+	if strings.HasPrefix(strings.ToLower(link), "magnet:") {
+		hash := downloadclient.HashFromMagnet(link)
+		if hash == "" {
+			hash = downloadclient.NormaliseHash(req.InfoHash)
+		}
+		return &connector.DownloadRef{URL: link, InfoHash: hash, Type: "magnet", Title: req.Title}, nil
+	}
+
+	conn, err := s.indexers.Connector(ctx, indexer.ID)
+	if err != nil {
+		return nil, &GrabError{Kind: GrabKindSource, Message: "无法连接站点以解析下载链接：" + err.Error()}
+	}
+	ref, err := conn.ResolveDownload(ctx, connector.Release{
+		Title:        req.Title,
+		DownloadURL:  link,
+		InfoHash:     strings.TrimSpace(req.InfoHash),
+		DownloadType: strings.TrimSpace(req.DownloadType),
+		IndexerID:    indexer.ID,
+		IndexerName:  indexer.Name,
+	})
+	if err != nil {
+		return nil, &GrabError{Kind: GrabKindSource, Message: "无法取得该资源的下载链接：" + err.Error()}
+	}
+	if ref == nil || strings.TrimSpace(ref.URL) == "" {
+		return nil, &GrabError{Kind: GrabKindSource, Message: "站点没有返回可用的下载链接"}
+	}
+	return ref, nil
+}
+
+// confirm asks the client whether the task it just accepted really exists.
+// Downloaders register an added torrent asynchronously, so the check retries
+// briefly; a task that never appears is reported as a failure rather than a
+// success the user cannot find. When the task cannot be addressed at all (no
+// infohash and a client that reports no handle) checked is false and the caller
+// treats the outcome as unknown instead of guessing.
+//
+// The wait gets its own slice of the budget: sharing the push timeout starved
+// the check exactly when the client was slow, so a task that did exist was
+// reported as unknown.
+func (s *GrabService) confirm(ctx context.Context, client downloadclient.Client, ref string) (found bool, task *downloadclient.Task, checked bool, err error) {
+	if strings.TrimSpace(ref) == "" {
+		return false, nil, false, nil
+	}
+	wait := s.confirmWait()
+	deadline := time.Now().Add(wait)
+	for {
+		task, ok, findErr := client.Find(ctx, ref)
+		if findErr != nil {
+			return false, nil, true, findErr
+		}
+		if ok {
+			return true, task, true, nil
+		}
+		if time.Now().After(deadline) {
+			return false, nil, true, nil
+		}
+		select {
+		case <-ctx.Done():
+			// The grab budget ran out while waiting: the task may still appear, so
+			// the outcome is unknown rather than a confirmed rejection.
+			return false, nil, true, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+func (s *GrabService) confirmWait() time.Duration {
+	if s.cfg != nil && s.cfg.Search.GrabConfirmWaitMS > 0 {
+		return time.Duration(s.cfg.Search.GrabConfirmWaitMS) * time.Millisecond
+	}
+	return 2 * time.Second
 }
 
 // GrabError is a classified grab failure with an optional existing record.

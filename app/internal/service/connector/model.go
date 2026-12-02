@@ -97,6 +97,11 @@ type DownloadRef struct {
 	InfoHash string
 	Type     string // magnet / torrent
 	Title    string
+	// Torrent holds the .torrent bytes when they were fetched here. A download
+	// client usually cannot reach a tracker's passkey or detail page link, so
+	// the bytes are uploaded rather than the URL handed over. When the fetch
+	// failed the field stays nil and URL is still usable.
+	Torrent []byte
 }
 
 // Connector is implemented by every indexer kind. SearchService depends only on

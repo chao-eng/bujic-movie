@@ -535,13 +535,20 @@ const confirmGrab = async () => {
     })
     const data = res.data as GrabResult
     trackSearch('grab_result', { success: true })
-    toast.info(data?.duplicate ? '该资源已在下载器中' : `任务已创建${data?.client_name ? '：' + data.client_name : ''}`)
+    toast.info(data?.duplicate ? '该资源已在下载器中' : `任务已在下载器创建${data?.client_name ? '：' + data.client_name : ''}`)
     closeGrab()
   } catch (err: any) {
     trackSearch('grab_result', { success: false })
     const data = err?.data as GrabResult | undefined
     if (err?.code === 40902) {
       toast.info('该资源已在下载器中')
+      closeGrab()
+      return
+    }
+    if (err?.code === 50401) {
+      // The downloader accepted the request but has not listed the task yet, so
+      // saying "任务已创建" would promise something the user cannot find.
+      toast.warning(err?.msg || '已提交，请到下载任务页确认')
       closeGrab()
       return
     }

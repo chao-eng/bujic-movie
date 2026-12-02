@@ -619,12 +619,27 @@ func newznabID(name string) (int, bool) {
 
 // ResolveDownload follows the definition download block: it may need a detail
 // page before the torrent link can be read.
+//
+// A tracker row frequently carries a <i>detail page</i> in its download field
+// (Torrent Downloads does exactly that). Pushing that URL into a download client
+// never works: nothing downloads the page, so the client rejects it or silently
+// drops the task while the UI reports success. The real link is therefore read
+// here, and when it turns out to be a .torrent the bytes are fetched too so the
+// client never has to reach the tracker itself.
 func (c *CardigannConnector) ResolveDownload(ctx context.Context, rel Release) (*DownloadRef, error) {
-	if rel.DownloadURL != "" && rel.InfoHash != "" {
-		return &DownloadRef{URL: rel.DownloadURL, InfoHash: rel.InfoHash, Type: rel.DownloadType, Title: rel.Title}, nil
+	if isMagnetLink(rel.DownloadURL) {
+		return &DownloadRef{URL: rel.DownloadURL, InfoHash: rel.InfoHash, Type: "magnet", Title: rel.Title}, nil
 	}
 	if c.def.Download == nil || len(c.def.Download.Selectors) == 0 {
-		return &DownloadRef{URL: rel.DownloadURL, InfoHash: rel.InfoHash, Type: rel.DownloadType, Title: rel.Title}, nil
+		return c.refFor(ctx, rel.DownloadURL, rel.InfoHash, rel.DownloadType, rel.Title)
+	}
+
+	source := rel.DownloadURL
+	if strings.TrimSpace(source) == "" {
+		source = rel.DetailsURL
+	}
+	if strings.TrimSpace(source) == "" {
+		return nil, NewError(KindParse, "结果缺少下载链接", "download", nil)
 	}
 
 	headers := map[string]string{"Referer": c.baseURL + "/"}
@@ -634,7 +649,7 @@ func (c *CardigannConnector) ResolveDownload(ctx context.Context, rel Release) (
 	headers = c.withSession(headers)
 
 	resp, err := c.exec.Do(ctx, httpclient.Request{
-		URL:       rel.DownloadURL,
+		URL:       source,
 		Header:    headers,
 		Allowed:   c.allowed,
 		RateKey:   c.rateKey(),
@@ -646,24 +661,134 @@ func (c *CardigannConnector) ResolveDownload(ctx context.Context, rel Release) (
 	}
 
 	for _, sel := range c.def.Download.Selectors {
-		value := extractFragment(resp.Body, sel.Selector, sel.Attribute)
+		// The selector itself is templated: Torrent Downloads picks the magnet
+		// anchor with `a[href*="{{ .Config.primarydownloadlink }}"]`. Passing the
+		// raw string to goquery never matched, so the definition fell back to the
+		// detail page and the client was handed an HTML URL.
+		selector := c.render(sel.Selector, nil)
+		if strings.TrimSpace(selector) == "" {
+			continue
+		}
+		value := extractFragment(resp.Body, selector, sel.Attribute)
 		if value == "" {
 			continue
 		}
-		if filtered, ferr := cardigann.ApplyFilters(value, sel.Filters); ferr == nil {
+		if filtered, ferr := cardigann.ApplyFiltersWithContext(value, sel.Filters, c.templateContext(nil)); ferr == nil {
 			value = filtered
 		}
-		if strings.HasPrefix(value, "magnet:") {
-			return &DownloadRef{URL: value, Type: "magnet", Title: rel.Title}, nil
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
 		}
-		return &DownloadRef{URL: absoluteURL(c.baseURL, value), Type: "torrent", Title: rel.Title}, nil
+		return c.refFor(ctx, absoluteURL(c.baseURL, value), rel.InfoHash, "", rel.Title)
 	}
 
 	// Some definitions expose a plain .torrent URL on the row itself.
-	if rel.DownloadURL != "" {
-		return &DownloadRef{URL: absoluteURL(c.baseURL, rel.DownloadURL), Type: "torrent", Title: rel.Title}, nil
+	if rel.DownloadURL != "" && !isMagnetLink(rel.DownloadURL) {
+		if ref, err := c.refFor(ctx, absoluteURL(c.baseURL, rel.DownloadURL), rel.InfoHash, rel.DownloadType, rel.Title); err == nil {
+			return ref, nil
+		}
 	}
 	return nil, NewError(KindParse, "无法从详情页取得下载链接", "download.selectors", nil)
+}
+
+// refFor normalises a resolved link into a DownloadRef, fetching the torrent
+// bytes for a plain .torrent URL.
+//
+// A page-shaped link that yields no torrent is an error, not a payload: pushing
+// it makes the downloader reject the task, which is exactly the "下载不生效" bug.
+// A link that looks like a .torrent but could not be fetched is still handed
+// over, because the client may be able to reach it itself.
+func (c *CardigannConnector) refFor(ctx context.Context, link, infoHash, kind, title string) (*DownloadRef, error) {
+	link = strings.TrimSpace(link)
+	if link == "" {
+		return nil, NewError(KindParse, "下载链接为空", "download", nil)
+	}
+	if isMagnetLink(link) {
+		return &DownloadRef{URL: link, InfoHash: infoHash, Type: "magnet", Title: title}, nil
+	}
+	kind = strings.TrimSpace(kind)
+	if kind == "" {
+		kind = "torrent"
+	}
+	ref := &DownloadRef{URL: link, InfoHash: infoHash, Type: kind, Title: title}
+	if kind != "torrent" {
+		return ref, nil
+	}
+	ref.Torrent = c.fetchTorrentBytes(ctx, link)
+	if ref.Torrent == nil && !looksLikeTorrentURL(link) {
+		return nil, NewError(KindParse, "下载页没有可用的种子或磁力链接", "download", nil)
+	}
+	return ref, nil
+}
+
+// looksLikeTorrentURL reports whether a link is plausibly a .torrent file
+// rather than an HTML page.
+func looksLikeTorrentURL(link string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(link))
+	if idx := strings.IndexAny(trimmed, "?#"); idx >= 0 {
+		trimmed = trimmed[:idx]
+	}
+	return strings.HasSuffix(trimmed, ".torrent")
+}
+
+// fetchTorrentBytes downloads a .torrent with the connector's session so the
+// passkey, cookie and rate limit all apply. It returns nil on failure.
+func (c *CardigannConnector) fetchTorrentBytes(ctx context.Context, link string) []byte {
+	headers := map[string]string{"Referer": c.baseURL + "/"}
+	if cookie := c.cookieHeader(); cookie != "" {
+		headers["Cookie"] = cookie
+	}
+	headers = c.withSession(headers)
+	resp, err := c.exec.Do(ctx, httpclient.Request{
+		URL:       link,
+		Header:    headers,
+		Allowed:   c.allowed,
+		RateKey:   c.rateKey(),
+		RateLimit: time.Duration(c.limitMS) * time.Millisecond,
+		Proxy:     c.proxy,
+		MaxBytes:  10 << 20,
+	})
+	if err != nil {
+		return nil
+	}
+	if !looksLikeTorrent(resp.Body) {
+		return nil
+	}
+	return resp.Body
+}
+
+func isMagnetLink(link string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(link)), "magnet:")
+}
+
+// templateContext builds the render context for a definition template, with the
+// instance settings/secrets and optionally a row's already extracted values.
+func (c *CardigannConnector) templateContext(result map[string]string) cardigann.TemplateContext {
+	ctx := cardigann.NewTemplateContext("", nil, nil, c.config())
+	if result != nil {
+		ctx.Result = result
+	}
+	return ctx
+}
+
+// render expands a templated selector with the instance configuration.
+func (c *CardigannConnector) render(src string, result map[string]string) string {
+	if !strings.Contains(src, "{{") {
+		return src
+	}
+	rendered, err := cardigann.Render(src, c.templateContext(result))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(rendered)
+}
+
+// looksLikeTorrent checks the bencode dictionary marker, so an HTML error page
+// is never uploaded to a download client as if it were a torrent.
+func looksLikeTorrent(body []byte) bool {
+	trimmed := strings.TrimSpace(string(body))
+	return strings.HasPrefix(trimmed, "d") && strings.Contains(trimmed, "4:info")
 }
 
 // withSession applies the manual browser session (cookies + UA) to headers.

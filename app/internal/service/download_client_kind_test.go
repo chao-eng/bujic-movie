@@ -251,6 +251,12 @@ func newTransmissionStub(t *testing.T) (*httptest.Server, func() map[string]any)
 		switch payload.Method {
 		case "session-get":
 			_, _ = w.Write([]byte(`{"result":"success","arguments":{"version":"4.0.5"}}`))
+		case "torrent-add":
+			// A real daemon answers with the new torrent's hash, which is what
+			// the grab path confirms against torrent-get.
+			_, _ = w.Write([]byte(`{"result":"success","arguments":{"torrent-added":{"hashString":"abcdef0123456789abcdef0123456789abcdef01","name":"t"}}}`))
+		case "torrent-get":
+			_, _ = w.Write([]byte(`{"result":"success","arguments":{"torrents":[{"hashString":"abcdef0123456789abcdef0123456789abcdef01","name":"t","status":4,"percentDone":0}]}}`))
 		default:
 			_, _ = w.Write([]byte(`{"result":"success","arguments":{}}`))
 		}

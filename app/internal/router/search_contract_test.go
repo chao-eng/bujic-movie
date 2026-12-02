@@ -281,6 +281,12 @@ func TestTST034_Code40902_DuplicateGrab(t *testing.T) {
 			_, _ = w.Write([]byte(`{"bujic":{"name":"bujic"}}`))
 		case "/api/v2/app/version":
 			_, _ = w.Write([]byte("v5.0.2"))
+		case "/api/v2/torrents/add":
+			_, _ = w.Write([]byte("Ok."))
+		case "/api/v2/torrents/info":
+			// The torrent the grab just added must be listed, otherwise the
+			// confirmation step correctly reports that it was never accepted.
+			_, _ = w.Write([]byte(`[{"hash":"abc","name":"T","state":"downloading","progress":0}]`))
 		default:
 			_, _ = w.Write([]byte("Ok."))
 		}

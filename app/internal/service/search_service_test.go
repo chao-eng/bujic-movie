@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1017,6 +1018,8 @@ func (p *pushedBody) String() string {
 }
 
 // newQBSiteCapturing serves a minimal qBittorrent API and records push bodies.
+// Torrents the stub is asked to add show up in torrents/info, so a grab can
+// confirm the task the way it does against a real client.
 func newQBSiteCapturing(t *testing.T) (*httptest.Server, func() string) {
 	t.Helper()
 	tasks, err := os.ReadFile(filepath.Join("search", "testdata", "qbittorrent", "torrents.json"))
@@ -1033,6 +1036,12 @@ func newQBSiteCapturing(t *testing.T) (*httptest.Server, func() string) {
 	log := &pushedBody{mu: make(chan struct{}, 1)}
 	log.mu <- struct{}{}
 
+	var listMu sync.Mutex
+	entries := []map[string]any{}
+	var seeded []map[string]any
+	_ = json.Unmarshal([]byte(taskArray), &seeded)
+	entries = append(entries, seeded...)
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v2/auth/login":
@@ -1046,9 +1055,25 @@ func newQBSiteCapturing(t *testing.T) (*httptest.Server, func() string) {
 			_ = r.ParseForm()
 			encoded, _ := json.Marshal(r.PostForm)
 			log.add(string(encoded))
+			hash := strings.ToLower(strings.TrimSpace(r.PostForm.Get("urls")))
+			if idx := strings.Index(hash, "urn:btih:"); idx >= 0 {
+				hash = hash[idx+len("urn:btih:"):]
+				if cut := strings.IndexAny(hash, "&?"); cut >= 0 {
+					hash = hash[:cut]
+				}
+			}
+			listMu.Lock()
+			entries = append(entries, map[string]any{
+				"hash": hash, "name": "added", "state": "downloading", "progress": 0,
+				"size": 1, "category": r.PostForm.Get("category"),
+			})
+			listMu.Unlock()
 			_, _ = w.Write([]byte("Ok."))
 		case "/api/v2/torrents/info":
-			_, _ = w.Write([]byte(taskArray))
+			listMu.Lock()
+			body, _ := json.Marshal(entries)
+			listMu.Unlock()
+			_, _ = w.Write(body)
 		default:
 			_, _ = w.Write([]byte("Ok."))
 		}
@@ -1135,8 +1160,130 @@ func TestTST058_ProxyTestIsCheap(t *testing.T) {
 	}
 }
 
-// TST-021 / AC-21 / AC-35: the grab dialog pre-fills the mapped category and
-// explains which rule produced it.
+// The reported bug: qBittorrent answers "Ok." but never lists the torrent. The
+// user was told "任务已创建" and found nothing in qBittorrent. A grab must confirm
+// the task against the downloader before reporting success.
+func TestGrab_UnconfirmedPushIsNotReportedAsCreated(t *testing.T) {
+	env := newTestEnv(t)
+	site := newCardigannSite(t, 1)
+	defer site.Close()
+	indexerID := env.createSiteNamed(t, "x", site.URL)
+
+	// A client that accepts every add call and never registers anything.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/auth/login":
+			http.SetCookie(w, &http.Cookie{Name: "SID", Value: "abc"})
+			_, _ = w.Write([]byte("Ok."))
+		case "/api/v2/torrents/info":
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			_, _ = w.Write([]byte("Ok."))
+		}
+	}))
+	defer srv.Close()
+
+	client, err := env.clients.Create(DownloadClientInput{
+		Name: "吞任务", Host: hostOf(t, srv.URL), Port: portOf(t, srv.URL),
+	})
+	if err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+
+	result, err := env.grabs.Grab(context.Background(), GrabRequest{
+		Fingerprint: "fp-swallowed", IndexerID: indexerID, Title: "t",
+		DownloadURL:  "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+		DownloadType: "magnet", ClientID: client.ID,
+	})
+	var grabErr *GrabError
+	if !errors.As(err, &grabErr) || grabErr.Kind != GrabKindClient {
+		t.Fatalf("error = %v, want a client rejection", err)
+	}
+	if result == nil || result.Status != "failed" {
+		t.Fatalf("result = %+v, want failed", result)
+	}
+	records, _ := env.grabs.Records(10)
+	if len(records) != 1 || records[0].Status != "failed" || records[0].ErrorKind != "not_accepted" {
+		t.Fatalf("records = %+v, want a failed record with not_accepted", records)
+	}
+}
+
+// A downloader whose task list cannot be read leaves the outcome unknown; the
+// caller must not be told the task exists.
+func TestGrab_UnreadableTaskListStaysPending(t *testing.T) {
+	env := newTestEnv(t)
+	site := newCardigannSite(t, 1)
+	defer site.Close()
+	indexerID := env.createSiteNamed(t, "x", site.URL)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/auth/login":
+			http.SetCookie(w, &http.Cookie{Name: "SID", Value: "abc"})
+			_, _ = w.Write([]byte("Ok."))
+		case "/api/v2/torrents/add":
+			_, _ = w.Write([]byte("Ok."))
+		case "/api/v2/torrents/info":
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			_, _ = w.Write([]byte("Ok."))
+		}
+	}))
+	defer srv.Close()
+
+	client, err := env.clients.Create(DownloadClientInput{
+		Name: "半坏", Host: hostOf(t, srv.URL), Port: portOf(t, srv.URL),
+	})
+	if err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+
+	result, err := env.grabs.Grab(context.Background(), GrabRequest{
+		Fingerprint: "fp-unreadable", IndexerID: indexerID, Title: "t",
+		DownloadURL:  "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+		DownloadType: "magnet", ClientID: client.ID,
+	})
+	var grabErr *GrabError
+	if !errors.As(err, &grabErr) || grabErr.Kind != GrabKindPending {
+		t.Fatalf("error = %v, want pending", err)
+	}
+	if result == nil || result.Status != "pending" {
+		t.Fatalf("result = %+v, want pending", result)
+	}
+}
+
+// A row link that cannot be turned into a real download link fails before
+// anything is pushed, instead of reporting a task that will never exist.
+func TestGrab_UnresolvableSourceLinkIsRejected(t *testing.T) {
+	env := newTestEnv(t)
+	site := newCardigannSite(t, 1)
+	defer site.Close()
+	indexerID := env.createSiteNamed(t, "x", site.URL)
+
+	qbSrv, pushed := newQBSiteCapturing(t)
+	defer qbSrv.Close()
+	client, err := env.clients.Create(DownloadClientInput{
+		Name: "NAS", Host: hostOf(t, qbSrv.URL), Port: portOf(t, qbSrv.URL),
+	})
+	if err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+
+	_, err = env.grabs.Grab(context.Background(), GrabRequest{
+		Fingerprint: "fp-bad-source", IndexerID: indexerID, Title: "t",
+		// The detail page 404s, so no torrent link can be read from it.
+		DownloadURL: site.URL + "/missing-detail-page", DownloadType: "torrent",
+		ClientID: client.ID,
+	})
+	var grabErr *GrabError
+	if !errors.As(err, &grabErr) || grabErr.Kind != GrabKindSource {
+		t.Fatalf("error = %v, want a source error", err)
+	}
+	if pushed() != "" {
+		t.Errorf("nothing should reach the downloader, got %s", pushed())
+	}
+}
+
 func TestTST021_GrabPreviewPrefillsCategory(t *testing.T) {
 	env := newTestEnv(t)
 	site := newCardigannSite(t, 1)

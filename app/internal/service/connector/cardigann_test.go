@@ -335,9 +335,153 @@ func TestTST050_CardigannHostAllowlist(t *testing.T) {
 	}
 }
 
-func TestTST033_CardigannResolveDownloadKeepsMagnet(t *testing.T) {
+// A tracker row commonly carries the detail page, and its .torrent link only
+// exists on that page. Pushing the page URL into a download client produced a
+// "created" task the client silently dropped (Torrent Downloads), so resolution
+// must follow the page and fetch the torrent bytes.
+func TestResolveDownload_FollowsDetailPageAndFetchesTorrent(t *testing.T) {
+	def := `
+id: detail-page
+name: detail page site
+type: public
+links:
+  - https://tracker.example/
+caps:
+  modes:
+    search: [q]
+search:
+  path: /search
+  rows:
+    selector: tr
+  fields:
+    title:
+      selector: a.title
+    download:
+      selector: a.title
+      attribute: href
+download:
+  selectors:
+    - selector: a.magnet
+      attribute: href
+`
+	parsed, err := cardigann.Parse("detail.yml", []byte(def))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	torrent := "d8:announce7:http://x4:infod4:name1:t6:lengthi1eee"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/torrent/9":
+			_, _ = w.Write([]byte(`<html><a class="magnet" href="/download/9.torrent">torrent</a></html>`))
+		case "/download/9.torrent":
+			_, _ = w.Write([]byte(torrent))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	exec, _ := httpclient.New(nil, memClock{}, "")
+	cloned := parsed.Definition
+	cloned.Links = []string{srv.URL}
+	conn, err := NewCardigann(&cloned, "站点", nil, nil, &memSession{}, exec, "", 0)
+	if err != nil {
+		t.Fatalf("NewCardigann: %v", err)
+	}
+
+	ref, err := conn.ResolveDownload(context.Background(), Release{
+		Title:       "t",
+		DownloadURL: srv.URL + "/torrent/9",
+	})
+	if err != nil {
+		t.Fatalf("ResolveDownload: %v", err)
+	}
+	if ref.Type != "torrent" {
+		t.Errorf("type = %q, want torrent", ref.Type)
+	}
+	if ref.URL != srv.URL+"/download/9.torrent" {
+		t.Errorf("url = %q, want the resolved torrent link", ref.URL)
+	}
+	if string(ref.Torrent) != torrent {
+		t.Fatalf("torrent bytes not fetched: %q", string(ref.Torrent))
+	}
+}
+
+// Torrent Downloads selects its download anchor with a templated selector
+// (`a[href*="{{ .Config.primarydownloadlink }}"]`). The raw template never
+// matched a real page, so resolution fell through to the detail-page URL and the
+// downloader received an HTML link — the reported "已提交下载 but qB 没有任务".
+func TestResolveDownload_RendersTemplatedSelector(t *testing.T) {
+	def := `
+id: templated
+name: templated site
+type: public
+links:
+  - https://tracker.example/
+caps:
+  modes:
+    search: [q]
+settings:
+  - name: primarydownloadlink
+    type: select
+    label: Primary Download link
+    default: "magnet:"
+    options:
+      "magnet:": magnet
+      "//itorrents.": iTorrents
+search:
+  path: /search
+  rows:
+    selector: tr
+  fields:
+    title:
+      selector: a.title
+    download:
+      selector: a.title
+      attribute: href
+download:
+  selectors:
+    - selector: a[href*="{{ .Config.primarydownloadlink }}"]
+      attribute: href
+`
+	parsed, err := cardigann.Parse("templated.yml", []byte(def))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	magnet := "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=t"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The detail page carries the magnet anchor; the page itself must never
+		// be handed to a download client.
+		_, _ = w.Write([]byte(`<html><a href="` + magnet + `">magnet</a></html>`))
+	}))
+	defer srv.Close()
+
+	exec, _ := httpclient.New(nil, memClock{}, "")
+	cloned := parsed.Definition
+	cloned.Links = []string{srv.URL}
+	conn, err := NewCardigann(&cloned, "站点", nil, nil, &memSession{}, exec, "", 0)
+	if err != nil {
+		t.Fatalf("NewCardigann: %v", err)
+	}
+
+	ref, err := conn.ResolveDownload(context.Background(), Release{
+		Title: "t", DownloadURL: srv.URL + "/torrent/9",
+	})
+	if err != nil {
+		t.Fatalf("ResolveDownload: %v", err)
+	}
+	if ref.Type != "magnet" || ref.URL != magnet {
+		t.Fatalf("ref = %+v, want the magnet from the detail page", ref)
+	}
+}
+
+// A row that already carries a magnet must not cause a detail-page request.
+func TestResolveDownload_MagnetSkipsDetailPage(t *testing.T) {
 	def := loadCardigann(t, "fake-cardigann.yml")
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+	}))
 	defer srv.Close()
 	conn := newTestCardigann(t, def, srv, &memSession{})
 
@@ -349,6 +493,9 @@ func TestTST033_CardigannResolveDownloadKeepsMagnet(t *testing.T) {
 	}
 	if ref.Type != "magnet" {
 		t.Fatalf("type = %q", ref.Type)
+	}
+	if requests != 0 {
+		t.Fatalf("magnet resolution made %d requests, want 0", requests)
 	}
 }
 

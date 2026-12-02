@@ -617,6 +617,10 @@ func (h *SearchController) Grab(c *gin.Context) {
 				status, code = http.StatusConflict, 40902
 			case service.GrabKindPending:
 				status, code = http.StatusGatewayTimeout, 50401
+			case service.GrabKindSource:
+				// Nothing reached the downloader: the site's own link could not be
+				// resolved. Reporting it as a bad gateway would blame the client.
+				status, code = http.StatusUnprocessableEntity, 42205
 			}
 			c.JSON(status, gin.H{"code": code, "msg": grabErr.Message, "data": result})
 			return

@@ -54,6 +54,10 @@ type SearchConfig struct {
 	AliasResolution bool `mapstructure:"alias_resolution"`
 	// AliasTimeoutMS bounds alias resolution so it never eats the search budget.
 	AliasTimeoutMS int `mapstructure:"alias_timeout_ms"`
+	// GrabConfirmWaitMS bounds how long a grab waits for the downloader to list
+	// the task it just accepted. A client registers a torrent asynchronously, so
+	// "the add call returned Ok." alone is not proof the task exists.
+	GrabConfirmWaitMS int `mapstructure:"grab_confirm_wait_ms"`
 }
 
 type ServerConfig struct {
@@ -161,6 +165,7 @@ func LoadConfig(configPath string) (*Config, error) {
 	v.SetDefault("search.site_timeout_ms", 8000)
 	v.SetDefault("search.default_interval_ms", 2000)
 	v.SetDefault("search.grab_timeout_ms", 15000)
+	v.SetDefault("search.grab_confirm_wait_ms", 5000)
 	v.SetDefault("search.grab_window_ms", 60000)
 	v.SetDefault("search.record_retention_days", 90)
 	v.SetDefault("search.history_limit", 20)
